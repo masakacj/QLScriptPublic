@@ -16,6 +16,7 @@ UNIT=/etc/systemd/system/devspace.service
 PUBLIC_URL=
 USE_TUNNEL=0
 TOKEN_FILE=
+PAIR_URL=
 CF_VERSION=2026.11.1
 TUNNEL_UNIT=/etc/systemd/system/devspace-tunnel.service
 TUNNEL_DIR=/etc/devspace-tunnel
@@ -24,9 +25,10 @@ CF_METRICS=127.0.0.1:20246
 MARKER='# Managed by install-devspace-rocky9.sh'
 
 usage() {
-    echo "Usage: sudo bash install-rocky9.sh [--url https://mcp.example.com] [--tunnel] [--token-file /private/token]"
+    echo "Usage: sudo bash install-rocky9.sh [--url https://mcp.example.com] [--tunnel] [--token-file /private/token | --pair-url https://pair.example.com/pair]"
     echo "  --tunnel     Install a named Cloudflare Tunnel; prompt for missing domain/token."
     echo "  --token-file Read the named tunnel token from a local file (implies --tunnel)."
+    echo "  --pair-url   Redeem a one-time HTTPS enrollment code (implies --tunnel)."
     echo "  Without --tunnel, install DevSpace only."
     echo "Installs DevSpace $DEVSPACE_VERSION on Rocky Linux 9 with loopback port 7676."
 }
@@ -39,6 +41,9 @@ while (( $# )); do
         --token-file)
             [[ $# -ge 2 ]] || { usage >&2; exit 2; }
             TOKEN_FILE="$2"; USE_TUNNEL=1; shift 2 ;;
+        --pair-url)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            PAIR_URL="$2"; USE_TUNNEL=1; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -46,6 +51,12 @@ done
 if [[ -n "$PUBLIC_URL" && ! "$PUBLIC_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]]; then
     echo 'Use an HTTPS origin without a path, query, or credentials.' >&2
     exit 2
+fi
+if [[ -n "$PAIR_URL" ]]; then
+    [[ -z "$TOKEN_FILE" && "$PAIR_URL" =~ ^https://[a-zA-Z0-9.-]+/pair$ && -n "$PUBLIC_URL" ]] || {
+        echo 'Use --pair-url https://pair.example.com/pair with --url; do not combine with --token-file.' >&2
+        exit 2
+    }
 fi
 [[ $EUID -eq 0 ]] || { echo 'Run with sudo or as root.' >&2; exit 1; }
 [[ -r /etc/os-release ]] || { echo 'Cannot identify OS.' >&2; exit 1; }
@@ -81,7 +92,7 @@ fi
 if [[ -L "$TUNNEL_DIR" || -L "$TUNNEL_UNIT" ]]; then
     echo 'Symlinked tunnel configuration/service; refusing to modify.' >&2; exit 1
 fi
-for name in token origin; do
+for name in token origin pending-enrollment.json; do
     if [[ -L "$TUNNEL_DIR/$name" ]]; then echo 'Symlinked tunnel file; refusing to modify.' >&2; exit 1; fi
 done
 if [[ -f "$TUNNEL_DIR/origin" ]]; then
@@ -116,6 +127,45 @@ if (( USE_TUNNEL == 1 )); then
         IFS= read -r CF_TOKEN < "$TOKEN_FILE" || true
     elif [[ -f "$TUNNEL_DIR/token" ]]; then
         IFS= read -r CF_TOKEN < "$TUNNEL_DIR/token" || true
+    elif [[ -n "$PAIR_URL" || -f "$TUNNEL_DIR/pending-enrollment.json" ]]; then
+        # Persist only the restricted connector credential, not the CF management key or pairing code.
+        command -v curl >/dev/null && command -v python3 >/dev/null || {
+            echo 'Install curl and python3 before pairing.' >&2; exit 2
+        }
+        install -d -o root -g root -m 0700 "$TUNNEL_DIR"
+        pending="$TUNNEL_DIR/pending-enrollment.json"
+        parse_enrollment() {
+            python3 -c 'import json,sys,re
+d=json.load(open(sys.argv[1],encoding="utf-8"))
+t=d.get("token")
+if d.get("public_url")!=sys.argv[2] or not isinstance(t,str) or not re.fullmatch(r"[A-Za-z0-9_+/=-]{40,4096}",t):
+    raise SystemExit("Enrollment profile does not match target hostname")
+sys.stdout.write(t)' "$1" "$PUBLIC_URL"
+        }
+        if [[ ! -f "$pending" ]]; then
+            [[ -n "$PAIR_URL" ]] || { echo 'Missing enrollment URL.' >&2; exit 2; }
+            if ! { IFS= read -r -s -p 'One-time deployment pairing code: ' PAIR_CODE < /dev/tty; }; then
+                echo 'Interactive terminal required for one-time pairing.' >&2; exit 2
+            fi
+            printf '\n'
+            if [[ ! "$PAIR_CODE" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+                unset PAIR_CODE; echo 'Invalid pairing code format.' >&2; exit 2
+            fi
+            pending_tmp="$(mktemp "$TUNNEL_DIR/.enrollment.XXXXXX")"
+            if ! printf 'X-DevSpace-Pair: %s\n' "$PAIR_CODE" | curl -fsS --proto '=https' --connect-timeout 10 --max-time 25 \
+                --request POST --header @- "$PAIR_URL" -o "$pending_tmp"; then
+                unset PAIR_CODE; rm -f -- "$pending_tmp"
+                echo 'Pairing failed or expired. Request a new deployment code.' >&2; exit 1
+            fi
+            unset PAIR_CODE
+            if ! CF_TOKEN="$(parse_enrollment "$pending_tmp")"; then rm -f -- "$pending_tmp"; exit 1; fi
+            mv -T "$pending_tmp" "$pending"
+            chmod 0600 "$pending"
+            echo 'Secure enrollment profile received; no Cloudflare token input needed.'
+        else
+            CF_TOKEN="$(parse_enrollment "$pending")"
+            echo 'Reusing pending enrollment profile from previous installation.'
+        fi
     else
         printf '%s\n' 'Create a named Tunnel in Cloudflare Zero Trust; route the hostname to http://127.0.0.1:7676.'
         if ! { IFS= read -r -s -p 'Paste Cloudflare Tunnel token (hidden): ' CF_TOKEN < /dev/tty; }; then
@@ -421,6 +471,7 @@ EOF
     fi
     systemctl enable devspace-tunnel.service
     committed=1
+    rm -f -- "$TUNNEL_DIR/pending-enrollment.json"
     if curl -fsS --max-time 15 "$PUBLIC_URL/healthz" -o "$TMP/public-health.json" &&
         node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(h.ok!==true||h.name!=="devspace")process.exit(1)' "$TMP/public-health.json"; then
         echo "Public health check passed: $PUBLIC_URL/healthz"
