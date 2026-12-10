@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 022
 trap 'echo "Installation failed at line $LINENO" >&2' ERR
 
-VERSION=1.0.8
+DEVSPACE_VERSION=1.0.8
 NODE_VERSION=24.21.0
 BASE=/opt/devspace
 NODE_DIR="$BASE/node-v$NODE_VERSION"
@@ -17,7 +17,7 @@ MARKER='# Managed by install-devspace-rocky9.sh'
 
 usage() {
     echo "Usage: sudo bash install-rocky9.sh [--url https://mcp.example.com]"
-    echo "Installs DevSpace $VERSION on Rocky Linux 9 with loopback port 7676."
+    echo "Installs DevSpace $DEVSPACE_VERSION on Rocky Linux 9 with loopback port 7676."
 }
 while (( $# )); do
     case "$1" in
@@ -34,8 +34,7 @@ if [[ -n "$PUBLIC_URL" && ! "$PUBLIC_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?
 fi
 [[ $EUID -eq 0 ]] || { echo 'Run with sudo or as root.' >&2; exit 1; }
 [[ -r /etc/os-release ]] || { echo 'Cannot identify OS.' >&2; exit 1; }
-. /etc/os-release
-[[ "$ID" == rocky && "$VERSION_ID" =~ ^9(\.|$) ]] || {
+( . /etc/os-release; [[ "$ID" == rocky && "$VERSION_ID" =~ ^9(\.|$) ]] ) || {
     echo 'This installer is only for Rocky Linux 9.' >&2; exit 1;
 }
 case "$(uname -m)" in
@@ -76,10 +75,10 @@ export PATH="$NODE_DIR/bin:$BASE/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbi
 [[ "$(node -v)" == "v$NODE_VERSION" ]]
 echo '[2/5] Installing pinned DevSpace version'
 INSTALLED="$(node -e 'try {console.log(require(process.argv[1]).version)} catch {}' "$BASE/lib/node_modules/@waishnav/devspace/package.json")"
-if [[ "$INSTALLED" != "$VERSION" || ! -x "$BASE/bin/devspace" ]]; then
-    npm install --global --prefix "$BASE" --no-audit --no-fund "@waishnav/devspace@$VERSION"
+if [[ "$INSTALLED" != "$DEVSPACE_VERSION" || ! -x "$BASE/bin/devspace" ]]; then
+    npm install --global --prefix "$BASE" --no-audit --no-fund "@waishnav/devspace@$DEVSPACE_VERSION"
 fi
-[[ "$("$BASE/bin/devspace" --version)" == "$VERSION" ]]
+[[ "$("$BASE/bin/devspace" --version)" == "$DEVSPACE_VERSION" ]]
 node -e 'const m=require(process.argv[1]); const db=new m(":memory:"); db.prepare("SELECT 1").get(); db.close()' \
     "$BASE/lib/node_modules/@waishnav/devspace/node_modules/better-sqlite3"
 
@@ -181,7 +180,7 @@ if [[ "$HEALTHY" != 1 ]]; then
     echo 'DevSpace did not become healthy. Inspect: sudo journalctl -u devspace -n 80 --no-pager' >&2
     exit 1
 fi
-echo "DevSpace $VERSION is active: http://127.0.0.1:7676/mcp"
+echo "DevSpace $DEVSPACE_VERSION is active: http://127.0.0.1:7676/mcp"
 if [[ -n "$PUBLIC_URL" ]]; then
     echo "MCP endpoint: $PUBLIC_URL (append /mcp to the HTTPS origin)"
 else
