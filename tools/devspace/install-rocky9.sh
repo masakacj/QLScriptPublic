@@ -14,10 +14,20 @@ SERVICE_HOME=/home/devspace
 WORKSPACE="$SERVICE_HOME/workspace"
 UNIT=/etc/systemd/system/devspace.service
 PUBLIC_URL=
+USE_TUNNEL=0
+TOKEN_FILE=
+CF_VERSION=2026.11.1
+TUNNEL_UNIT=/etc/systemd/system/devspace-tunnel.service
+TUNNEL_DIR=/etc/devspace-tunnel
+TUNNEL_MARKER='# Managed by install-devspace-rocky9.sh (tunnel)'
+CF_METRICS=127.0.0.1:20246
 MARKER='# Managed by install-devspace-rocky9.sh'
 
 usage() {
-    echo "Usage: sudo bash install-rocky9.sh [--url https://mcp.example.com]"
+    echo "Usage: sudo bash install-rocky9.sh [--url https://mcp.example.com] [--tunnel] [--token-file /private/token]"
+    echo "  --tunnel     Install a named Cloudflare Tunnel; prompt for missing domain/token."
+    echo "  --token-file Read the named tunnel token from a local file (implies --tunnel)."
+    echo "  Without --tunnel, install DevSpace only."
     echo "Installs DevSpace $DEVSPACE_VERSION on Rocky Linux 9 with loopback port 7676."
 }
 while (( $# )); do
@@ -25,6 +35,10 @@ while (( $# )); do
         --url)
             [[ $# -ge 2 ]] || { usage >&2; exit 2; }
             PUBLIC_URL="$2"; shift 2 ;;
+        --tunnel) USE_TUNNEL=1; shift ;;
+        --token-file)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            TOKEN_FILE="$2"; USE_TUNNEL=1; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -60,6 +74,61 @@ elif [[ "$(systemctl show -p LoadState --value devspace.service 2>/dev/null || t
 fi
 if ! systemctl is-active --quiet devspace.service && ss -H -ltn 'sport = :7676' 2>/dev/null | grep -q .; then
     echo 'Port 7676 is already occupied.' >&2; exit 1
+fi
+
+
+# Keep the public origin in sync with an existing managed connector.
+if [[ -L "$TUNNEL_DIR" || -L "$TUNNEL_UNIT" ]]; then
+    echo 'Symlinked tunnel configuration/service; refusing to modify.' >&2; exit 1
+fi
+for name in token origin; do
+    if [[ -L "$TUNNEL_DIR/$name" ]]; then echo 'Symlinked tunnel file; refusing to modify.' >&2; exit 1; fi
+done
+if [[ -f "$TUNNEL_DIR/origin" ]]; then
+    IFS= read -r OLD_ORIGIN < "$TUNNEL_DIR/origin" || true
+    if [[ -n "$PUBLIC_URL" && "${PUBLIC_URL%/}" != "$OLD_ORIGIN" ]]; then
+        echo 'A different managed tunnel origin is already configured; refusing an implicit domain migration.' >&2; exit 1
+    fi
+    if (( USE_TUNNEL == 1 )) && [[ -z "$PUBLIC_URL" ]]; then PUBLIC_URL="$OLD_ORIGIN"; fi
+fi
+if (( USE_TUNNEL == 1 )); then
+    if [[ -e "$TUNNEL_UNIT" ]] && ! grep -Fxq "$TUNNEL_MARKER" "$TUNNEL_UNIT"; then
+        echo 'Existing unmanaged devspace-tunnel.service; refusing to overwrite.' >&2; exit 1
+    fi
+    if [[ ! -e "$TUNNEL_UNIT" && "$(systemctl show -p LoadState --value devspace-tunnel.service 2>/dev/null || true)" == loaded ]]; then
+        echo 'Existing unmanaged devspace-tunnel.service; refusing to overwrite.' >&2; exit 1
+    fi
+    if [[ -z "$PUBLIC_URL" ]]; then
+        if ! { IFS= read -r -p 'Cloudflare public hostname (e.g. mcp.example.com): ' PUBLIC_URL < /dev/tty; }; then
+            echo 'Specify --url https://your-hostname for noninteractive installs.' >&2; exit 2
+        fi
+        if [[ "$PUBLIC_URL" != https://* ]]; then PUBLIC_URL="https://$PUBLIC_URL"; fi
+    fi
+    if [[ ! "$PUBLIC_URL" =~ ^https://[a-zA-Z0-9.-]+/?$ ]]; then
+        echo 'Named tunnel requires an HTTPS hostname without a port or path.' >&2; exit 2
+    fi
+    PUBLIC_URL="${PUBLIC_URL%/}"
+    set +x
+    umask 077
+    CF_TOKEN=
+    if [[ -n "$TOKEN_FILE" ]]; then
+        [[ -f "$TOKEN_FILE" && -r "$TOKEN_FILE" ]] || { echo 'Token file not readable.' >&2; exit 2; }
+        IFS= read -r CF_TOKEN < "$TOKEN_FILE" || true
+    elif [[ -f "$TUNNEL_DIR/token" ]]; then
+        IFS= read -r CF_TOKEN < "$TUNNEL_DIR/token" || true
+    else
+        printf '%s\n' 'Create a named Tunnel in Cloudflare Zero Trust; route the hostname to http://127.0.0.1:7676.'
+        if ! { IFS= read -r -s -p 'Paste Cloudflare Tunnel token (hidden): ' CF_TOKEN < /dev/tty; }; then
+            echo 'Supply --token-file for a noninteractive install.' >&2; exit 2
+        fi
+        printf '\n'
+    fi
+    CF_TOKEN="${CF_TOKEN%$'\r'}"
+    if [[ ! "$CF_TOKEN" =~ ^[A-Za-z0-9_+/=-]{40,4096}$ ]]; then
+        unset CF_TOKEN
+        echo 'Invalid tunnel token format. Paste only the token, not the install command.' >&2; exit 2
+    fi
+    umask 022
 fi
 
 echo '[1/5] Installing OS dependencies'
@@ -244,11 +313,135 @@ if [[ "$HEALTHY" != 1 ]]; then
 fi
 systemctl enable devspace.service
 MUTATING=0
+
+deploy_tunnel() (
+    set -Eeuo pipefail
+    set +x
+    umask 077
+    echo '[6/7] Installing Cloudflare named tunnel'
+    local cf_asset cf_sha cf_bin cf_backup had_tunnel old_active old_enabled committed
+    case "$ARCH" in
+        x64) cf_asset=cloudflared-linux-amd64; cf_sha=97bb3b02d23a5980fc9c15a1a270e692da1923f103f920d5b16d4931d5ab55e7 ;;
+        arm64) cf_asset=cloudflared-linux-arm64; cf_sha=b155cec3e48e489cfb8e5c602769fb8c771083018d8881d68b4d18a791567c5a ;;
+        *) exit 1 ;;
+    esac
+    install -d -m 0755 "$BASE/tools"
+    cf_bin="$BASE/tools/cloudflared-$CF_VERSION"
+    if [[ -L "$cf_bin" ]]; then echo 'Unexpected cloudflared symlink.' >&2; exit 1; fi
+    if [[ ! -e "$cf_bin" ]]; then
+        curl -fsSL --retry 3 --connect-timeout 15 \
+            "https://github.com/cloudflare/cloudflared/releases/download/$CF_VERSION/$cf_asset" -o "$TMP/cloudflared"
+        printf '%s  %s\n' "$cf_sha" "$TMP/cloudflared" | sha256sum -c -
+        install -m 0755 "$TMP/cloudflared" "$cf_bin"
+    fi
+    printf '%s  %s\n' "$cf_sha" "$cf_bin" | sha256sum -c -
+    "$cf_bin" --version
+    cf_backup="$(mktemp -d "$BASE/backups/tunnel.XXXXXX")"
+    had_tunnel=0; old_active=0; old_enabled=0; committed=0
+    if [[ -f "$TUNNEL_UNIT" ]]; then
+        had_tunnel=1
+        cp -a -- "$TUNNEL_UNIT" "$cf_backup/unit"
+        if systemctl is-active --quiet devspace-tunnel.service; then old_active=1; fi
+        if systemctl is-enabled --quiet devspace-tunnel.service; then old_enabled=1; fi
+    fi
+    for name in token origin; do
+        if [[ -f "$TUNNEL_DIR/$name" ]]; then cp -a -- "$TUNNEL_DIR/$name" "$cf_backup/$name"; fi
+    done
+    rollback_tunnel() {
+        local rc=$?
+        trap - EXIT
+        unset CF_TOKEN
+        if (( committed == 0 )); then
+            set +e
+            echo 'Tunnel deployment did not complete; restoring previous connector configuration.' >&2
+            systemctl stop devspace-tunnel.service 2>/dev/null
+            if (( old_enabled == 0 )); then systemctl disable devspace-tunnel.service 2>/dev/null; fi
+            for name in token origin; do
+                rm -f -- "$TUNNEL_DIR/$name"
+                if [[ -f "$cf_backup/$name" ]]; then cp -a -- "$cf_backup/$name" "$TUNNEL_DIR/$name"; fi
+            done
+            if (( had_tunnel == 1 )); then install -m 0644 "$cf_backup/unit" "$TUNNEL_UNIT"; else rm -f -- "$TUNNEL_UNIT"; fi
+            systemctl daemon-reload
+            if (( old_enabled == 1 )); then systemctl enable devspace-tunnel.service; fi
+            if (( old_active == 1 )); then systemctl start devspace-tunnel.service; fi
+            echo 'DevSpace local service remains installed. Check: sudo journalctl -u devspace-tunnel -n 60 --no-pager' >&2
+        fi
+        exit "$rc"
+    }
+    trap rollback_tunnel EXIT
+    if (( had_tunnel == 1 )); then systemctl stop devspace-tunnel.service; fi
+    if ss -H -ltn 'sport = :20246' | grep -q .; then
+        echo 'Cloudflared metrics port 20246 is occupied.' >&2; exit 1
+    fi
+    install -d -m 0700 "$TUNNEL_DIR"
+    chown root:root "$TUNNEL_DIR"; chmod 0700 "$TUNNEL_DIR"
+    printf '%s\n' "$CF_TOKEN" > "$TMP/tunnel-token"
+    unset CF_TOKEN
+    install -o root -g root -m 0600 "$TMP/tunnel-token" "$TUNNEL_DIR/token"
+    rm -f -- "$TMP/tunnel-token"
+    printf '%s\n' "$PUBLIC_URL" > "$TMP/tunnel-origin"
+    install -o root -g root -m 0600 "$TMP/tunnel-origin" "$TUNNEL_DIR/origin"
+    cat > "$TMP/devspace-tunnel.service" <<EOF
+$TUNNEL_MARKER
+[Unit]
+Description=DevSpace Cloudflare Named Tunnel
+Wants=network-online.target devspace.service
+After=network-online.target devspace.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+LoadCredential=tunnel-token:$TUNNEL_DIR/token
+ExecStart=$cf_bin tunnel --no-autoupdate --protocol http2 --metrics $CF_METRICS run --token-file %d/tunnel-token
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    install -m 0644 "$TMP/devspace-tunnel.service" "$TUNNEL_UNIT"
+    if command -v restorecon >/dev/null 2>&1; then restorecon -R "$TUNNEL_DIR"; restorecon "$TUNNEL_UNIT"; fi
+    systemctl daemon-reload
+    systemctl restart devspace-tunnel.service
+    echo '[7/7] Checking tunnel readiness and public HTTPS route'
+    local ready=0
+    for i in $(seq 1 45); do
+        if systemctl is-active --quiet devspace-tunnel.service && curl -fsS --max-time 2 "http://$CF_METRICS/ready" >/dev/null 2>&1; then ready=1; break; fi
+        sleep 2
+    done
+    if (( ready != 1 )); then
+        echo 'Tunnel did not connect. Check token and outbound TCP 7844 connectivity.' >&2; exit 1
+    fi
+    systemctl enable devspace-tunnel.service
+    committed=1
+    if curl -fsS --max-time 15 "$PUBLIC_URL/healthz" -o "$TMP/public-health.json" &&
+        node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(h.ok!==true||h.name!=="devspace")process.exit(1)' "$TMP/public-health.json"; then
+        echo "Public health check passed: $PUBLIC_URL/healthz"
+        echo "MCP URL: $PUBLIC_URL/mcp"
+    else
+        echo 'Tunnel is connected, but the public health check did not pass.' >&2
+        echo "In Cloudflare Zero Trust, route $PUBLIC_URL to HTTP http://127.0.0.1:7676; check DNS and Access rules." >&2
+        echo "Then verify: curl -fsS $PUBLIC_URL/healthz" >&2
+        echo "MCP URL after public routing works: $PUBLIC_URL/mcp"
+    fi
+)
+if (( USE_TUNNEL == 1 )); then
+    deploy_tunnel
+    unset CF_TOKEN
+fi
+
 echo "DevSpace $DEVSPACE_VERSION is active: http://127.0.0.1:7676/mcp"
-if [[ -n "$PUBLIC_URL" ]]; then
+if (( USE_TUNNEL == 0 )) && [[ -n "$PUBLIC_URL" ]]; then
     echo "MCP endpoint: $PUBLIC_URL (append /mcp to the HTTPS origin)"
-else
-    echo 'Configure the HTTPS proxy/Tunnel and rerun with --url before connecting remotely.'
+elif (( USE_TUNNEL == 0 )); then
+    echo 'Configure the HTTPS proxy/Tunnel and rerun with --url, or use --tunnel.'
 fi
 echo 'Owner password (view locally only): sudo cat /home/devspace/.devspace/auth.json'
 echo 'SELinux and firewall were not changed. No sudo rights were granted to the service user.'
