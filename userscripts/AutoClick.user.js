@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自选元素自动点击
 // @namespace    https://github.com/masakacj/QLScriptPublic
-// @version      1.0.0
+// @version      1.0.1
 // @description  从油猴菜单点选网页元素，或填写 CSS 与文字。按站点管理规则。
 // @match        https://*/*
 // @match        http://*/*
@@ -32,7 +32,7 @@
       (!el.checkVisibility || el.checkVisibility({opacityProperty:true})));
   }
   function ready(el) {
-    return !el.closest(':disabled,[disabled],[aria-disabled=true],[aria-busy=true],[data-dot-request-action]') &&
+    return !el.closest(':disabled,[disabled],[aria-disabled=true],[aria-busy=true]') &&
       getComputedStyle(el).pointerEvents !== 'none';
   }
   function tick() {
@@ -140,7 +140,7 @@
         <label id="delay">最短间隔（秒）<input id="seconds" type="number" min="1" value="3"></label>
         <output></output>
         <footer><button id="test">检查匹配</button><button id="save">保存并启用</button></footer>
-        <small>关闭面板后运行。仅点击唯一可见且可用的目标。请勿用于支付、删除或授权确认。</small>
+        <small>关闭面板后按你保存的规则运行。仅点击唯一可见且可用的目标。</small>
         <article>本站规则</article>
       </dialog>`;
     document.body.append(panel);
@@ -166,7 +166,7 @@
       let matches;
       try {matches=targets(r);}catch{return message('请填写有效的 CSS 选择器');}
       if(matches.length>1) return message('匹配到 '+matches.length+' 个可见元素，请缩小范围');
-      message(!matches.length?'暂未出现，可保存等待':ready(matches[0])?'匹配到 1 个可点击元素':'目标不可用或受保护');
+      message(!matches.length?'暂未出现，可保存等待':ready(matches[0])?'匹配到 1 个可点击元素':'目标当前不可点击');
       if(!commit) return;
       if(state.rules.some(x=>x!==editing && x.css===r.css && x.text===r.text && x.path===r.path)) return message('规则已存在，请编辑原规则');
       if(editing) state.rules[state.rules.indexOf(editing)]=r;
