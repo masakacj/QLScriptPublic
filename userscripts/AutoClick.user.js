@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         自选元素自动点击
 // @namespace    https://github.com/masakacj/QLScriptPublic
-// @version      1.0.1
-// @description  从油猴菜单点选网页元素，或填写 CSS 与文字。按站点管理规则。
+// @version      1.0.2
+// @description  点击网页右下角「自动点击」来点选元素，或填写 CSS 与文字。按站点管理规则。
 // @match        https://*/*
 // @match        http://*/*
 // @noframes
@@ -19,7 +19,7 @@
   const key = 'click:' + location.origin;
   let state = GM_getValue(key, {on:true, rules:[]});
   const history = new Map();
-  let timer, panel, picking = false;
+  let timer, panel, launcher, picking = false;
   const normalize = s => s.trim().replace(/\s+/g, ' ');
   const label = el => normalize(el.matches('input[type=button],input[type=submit]') ?
     el.value : el.textContent || '') || normalize(el.getAttribute('aria-label') || '');
@@ -78,11 +78,32 @@
   function close() {
     panel?.remove();
     panel = null;
+    updateLauncher();
+  }
+  function updateLauncher() {
+    if (launcher) launcher.style.setProperty('display', panel || picking ? 'none' : 'block', 'important');
+  }
+  function mountLauncher() {
+    launcher = document.createElement('div');
+    launcher.style.cssText = 'all:initial!important;position:fixed!important;right:16px!important;bottom:20px!important;z-index:2147483647!important';
+    const root = launcher.attachShadow({mode:'closed'});
+    root.innerHTML = `<style>
+      button{font:14px/1.4 system-ui;color:white;background:#006e66;border:1px solid #fff8;
+        border-radius:24px;padding:10px 16px;cursor:pointer;box-shadow:0 3px 14px #0003}
+      button:hover{background:#00534d}button:focus-visible{outline:3px solid #36c5d6;outline-offset:3px}
+    </style><button type="button" title="自选元素自动点击 v1.0.2 · Alt+Shift+A">自动点击</button>`;
+    root.querySelector('button').onclick = event => {
+      event.stopPropagation();
+      open();
+    };
+    document.documentElement.append(launcher);
+    updateLauncher();
   }
   function pick() {
     if (picking) return;
     close();
     picking = true;
+    updateLauncher();
     const box = document.createElement('div');
     box.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;outline:3px solid #0ac;background:#00aacc22';
     document.body.append(box);
@@ -93,6 +114,7 @@
       controller.abort();
       box.remove();
       picking=false;
+      updateLauncher();
     }
     listen('keydown',e=>{if(e.key==='Escape'){e.preventDefault();stop();}});
     listen('pointermove',e=>{
@@ -114,6 +136,7 @@
     if (picking) return;
     close();
     panel=document.createElement('div');
+    updateLauncher();
     const root=panel.attachShadow({mode:'closed'});
     root.innerHTML=`
       <style>
@@ -130,7 +153,7 @@
         article{border-top:1px solid #ddd;margin-top:16px}section button{padding:4px 6px}
       </style>
       <dialog>
-        <header><strong>自动点击</strong><button id="toggle"></button><button id="close">关闭</button></header>
+        <header><strong>自动点击 v1.0.2</strong><button id="toggle"></button><button id="close">关闭</button></header>
         <small id="site"></small>
         <footer><button id="pick">点选网页元素</button>按 Esc 取消点选</footer>
         <label>CSS 选择器<input id="css" placeholder="例如 button.load-more"></label>
@@ -196,7 +219,25 @@
     $('dialog').showModal();
     if(draft.css) check(false);
   }
-  GM_addValueChangeListener(key, (_, old, next, remote) => {
+  mountLauncher();
+  window.addEventListener('keydown', event => {
+    if (event.altKey && event.shiftKey && event.code === 'KeyA' && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      if (panel) close();
+      else open();
+    }
+  });
+  if (typeof GM_registerMenuCommand === 'function') {
+    for (const [title, callback] of [
+      ['点选自动点击目标（Esc 取消）', pick],
+      ['管理本站规则 / 手动添加', () => open()]
+    ]) {
+      try { GM_registerMenuCommand(title, callback); }
+      catch (error) { console.warn('[自选元素自动点击] 菜单注册失败，可使用页面右下角按钮', error); }
+    }
+  }
+  if (typeof GM_addValueChangeListener === 'function') try {
+    GM_addValueChangeListener(key, (_, old, next, remote) => {
     if (!remote || !next) return;
     for (const rule of next.rules) {
       const oldRule = state.rules.find(x => JSON.stringify(x) === JSON.stringify(rule));
@@ -206,8 +247,10 @@
     state = next;
     close();
     schedule();
-  });
-  GM_registerMenuCommand('点选自动点击目标（Esc 取消）',pick);
-  GM_registerMenuCommand('管理本站规则 / 手动添加',()=>open());
+    });
+  } catch (error) {
+    console.warn('[自选元素自动点击] 跨标签同步未启用', error);
+  }
   schedule();
 })();
+
